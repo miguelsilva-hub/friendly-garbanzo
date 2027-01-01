@@ -1,5 +1,7 @@
 // Pesquisa de leads da FILTRUM: Google Maps (nome, nota, avaliações, telefone, site, endereço)
 // + Biblioteca de Anúncios da Meta (anúncios ativos e data de início).
+// Perfil buscado: quem NÃO anuncia e tem presença fraca (nota baixa, poucas avaliações, perfil do Google sem dono, sem site).
+// Quem aparece como Patrocinado no Maps ou tem anúncio ativo na Meta sai com descartar=true.
 // Uso: node pesquisar.js --cidade "São Luís - MA" --segmentos "academia,odontologia" --por-segmento 8 --saida /caminho/candidatos.json
 const {chromium}=require('playwright');const fs=require('fs');
 const arg=(k,d)=>{const i=process.argv.indexOf('--'+k);return i>0?process.argv[i+1]:d};
@@ -21,16 +23,18 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
       await p.goto('https://www.google.com/maps/search/'+encodeURIComponent(q)+'?hl=pt-BR',{waitUntil:'domcontentloaded',timeout:45000});
       const c=await p.$('button:has-text("Aceitar tudo"), button:has-text("Accept all")');if(c)await c.click().catch(()=>{});
       await p.waitForSelector('div[role="feed"]',{timeout:20000});
-      for(let i=0;i<4;i++){await p.evaluate(()=>document.querySelector('div[role="feed"]')?.scrollBy(0,3000));await sleep(1500)}
+      for(let i=0;i<8;i++){await p.evaluate(()=>document.querySelector('div[role="feed"]')?.scrollBy(0,3000));await sleep(1500)}
       const itens=await p.evaluate(()=>[...document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]')].map(a=>{const card=a.closest('div[jsaction]')?.parentElement||a.parentElement;return{nome:a.getAttribute('aria-label'),url:a.href.split('?')[0],texto:(card?card.innerText:'').replace(/\n+/g,' | ')}}));
-      let n=0;
+      // o Maps ordena por relevância e põe os mais fortes no topo: ler a lista inteira e puxar pra frente quem tem presença fraca
+      const cand=[];
       for(const it of itens){
-        if(!it.nome||vistos.has(it.url)||FRANQUIA.test(it.nome))continue;
-        const m=it.texto.match(/(\d,\d)\s*\(([\d.]+)\)/);
-        const patrocinado=/Patrocinado/i.test(it.texto);
-        vistos.add(it.url);out.push({segmento:seg,nome:it.nome,url:it.url,nota:m?m[1]:'',avaliacoes:m?parseInt(m[2].replace(/\./g,'')):null,patrocinadoNoMaps:patrocinado});
-        if(++n>=porSeg)break;
+        if(!it.nome||vistos.has(it.url)||FRANQUIA.test(it.nome)||/Patrocinado/i.test(it.texto))continue;
+        vistos.add(it.url);
+        const m=it.texto.match(/(\d,\d)\s*\(([\d.]+)\)/);const nota=m?parseFloat(m[1].replace(',','.')):null,av=m?parseInt(m[2].replace(/\./g,'')):null;
+        const fraco=(nota==null?3:nota<4?3:nota<4.5?2:0)+(av!=null&&av<30?2:0);
+        cand.push({fraco,o:{segmento:seg,nome:it.nome,url:it.url,nota:m?m[1]:'',avaliacoes:av,patrocinadoNoMaps:false}});
       }
+      cand.sort((a,b)=>b.fraco-a.fraco);const n=Math.min(porSeg,cand.length);cand.slice(0,n).forEach(c=>out.push(c.o));
       console.error(`[maps] ${q}: ${n}`);
     }catch(e){console.error('[maps] erro',q,e.message.slice(0,90))}
   }
@@ -44,7 +48,8 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
         endereco:(q('button[data-item-id="address"]')?.getAttribute('aria-label')||'').replace(/^Endereço:\s*/,''),
         avalTxt:q('div.F7nice')?.innerText||'',
         avalAria:[...document.querySelectorAll('[aria-label]')].map(e=>e.getAttribute('aria-label')).find(a=>/\d[\d.]*\s+(avaliações|avaliação|comentários)/.test(a))||'',
-        respostasDoDono:(document.body.innerText.match(/Resposta do proprietário/g)||[]).length}}));
+        respostasDoDono:(document.body.innerText.match(/Resposta do proprietário/g)||[]).length,
+        perfilSemDono:/Reivindicar (esta|este) (empresa|neg[oó]cio)|Claim this business/i.test(document.body.innerText)}}));
       {const m=(o.avalTxt||'').match(/(\d,\d)/);if(m&&!o.nota)o.nota=m[1];
        const r=(o.avalTxt.match(/\(([\d.]+)\)/)||[])[1]||(o.avalAria.match(/([\d.]+)\s+(avalia|coment)/)||[])[1];
        if(r&&o.avaliacoes==null)o.avaliacoes=parseInt(r.replace(/\./g,''));delete o.avalTxt;delete o.avalAria}
@@ -72,5 +77,16 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
     }
     if(vazios===out.length&&out.length>3)console.error('[aviso] A Biblioteca devolveu vazio pra todos: provável limite da Meta. Trate "sem anúncio" como NÃO CONFIRMADO.');
   }
+  // sinais de presença fraca e pontuação (maior = mais perto do cliente que a FILTRUM procura)
+  for(const o of out){const s=[];let pts=0;const nota=o.nota?parseFloat(o.nota.replace(',','.')):null,site=o.site||'';
+    if(!site){s.push('Sem site');pts+=3}else if(/instagram\.com|wa\.me|whatsapp|linktr\.ee|facebook\.com/i.test(site)){s.push('Sem site próprio');pts+=2}
+    if(o.perfilSemDono){s.push('Perfil do Google sem dono');pts+=3}
+    if(nota==null){s.push('Sem avaliações no Google');pts+=2}else if(nota<4){s.push('Nota '+o.nota+' no Google');pts+=3}else if(nota<4.5){s.push('Nota '+o.nota+' no Google');pts+=2}else if(nota<4.7)pts+=1;
+    if(o.avaliacoes!=null&&o.avaliacoes<30){s.push(o.avaliacoes+(o.avaliacoes===1?' avaliação':' avaliações')+' no Google');pts+=2}
+    if(o.nomeComPalavraChave){s.push('Nome com palavra-chave');pts+=1}
+    o.sinais=s;o.pontuacao=pts;
+    const anuncia=(o.anuncios||[]).length>0;o.descartar=anuncia;o.motivoDescarte=anuncia?'Anúncio ativo na Meta':'';
+    o.anunciosConfirmado=o.anunciosStatus==='ok';}
+  out.sort((a,b)=>(a.descartar-b.descartar)||(b.pontuacao-a.pontuacao));
   fs.writeFileSync(saida,JSON.stringify(out,null,1));console.error(`[fim] ${out.length} candidatos em ${saida}`);await b.close();
 })();
